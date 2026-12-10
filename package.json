@@ -1,0 +1,57 @@
+{
+  "name": "aeo-lint",
+  "version": "0.1.0",
+  "description": "100% offline AEO (Answer Engine Optimization) technical linter for robots.txt AI bots, llms.txt, JSON-LD schema, and answer-first copy.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "aeo-lint": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "homepage": "https://parrotrank.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coduy96/aeo-lint.git"
+  },
+  "bugs": {
+    "url": "https://github.com/coduy96/aeo-lint/issues"
+  },
+  "keywords": [
+    "aeo",
+    "seo",
+    "llms-txt",
+    "robots-txt",
+    "json-ld",
+    "ai-search",
+    "linter",
+    "cli",
+    "parrotrank"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2"
+  }
+}
