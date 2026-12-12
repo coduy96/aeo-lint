@@ -64,8 +64,10 @@ function hasField(obj: Record<string, unknown>, field: string): boolean {
   return true;
 }
 
-export function analyzeSchemaAndStructure(html: string): SchemaAnalysis {
-  const $ = cheerio.load(html);
+export function analyzeSchemaAndStructure(
+  htmlOrDoc: string | cheerio.CheerioAPI
+): SchemaAnalysis {
+  const $ = typeof htmlOrDoc === 'string' ? cheerio.load(htmlOrDoc) : htmlOrDoc;
   const fixes: AeoFix[] = [];
 
   const items: JsonLdItem[] = [];

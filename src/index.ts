@@ -13,3 +13,4 @@ export {
   auditLocalDirectory,
   auditUrlLocal,
 } from './analyzer.js';
+export { isPrivateIp, safeFetchLocal, type SafeFetchLocalOptions } from './ssrf.js';

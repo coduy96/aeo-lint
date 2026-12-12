@@ -1,12 +1,14 @@
-import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
-import net from 'node:net';
 import path from 'node:path';
+import * as cheerio from 'cheerio';
 import { analyzeAnswerFirst } from './answer-first.js';
 import { analyzeLlmsTxt } from './llms-txt.js';
 import { analyzeRobotsTxt } from './robots.js';
 import { analyzeSchemaAndStructure } from './schema-jsonld.js';
+import { assertSafePublicHttpUrl, safeFetchLocal } from './ssrf.js';
 import type { AeoAssets, AeoAuditResult, AeoFix, AuditOptions } from './types.js';
+
+export { assertSafePublicHttpUrl } from './ssrf.js';
 
 export const UPGRADE_PROMPT =
   'Upgrade to live SERP, ChatGPT/Perplexity citations & Watchdog: run "parrotrank login" (20 free credits at parrotrank.com)';
@@ -21,103 +23,27 @@ function sortFixes(fixes: AeoFix[]): AeoFix[] {
   return [...fixes].sort((a, b) => PRIORITY_WEIGHT[a.priority] - PRIORITY_WEIGHT[b.priority]);
 }
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === undefined || b === undefined) return true;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-function isPrivateIp(ip: string): boolean {
-  const normalized = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (net.isIPv4(normalized)) {
-    return isPrivateIpv4(normalized);
-  }
-  if (net.isIPv6(normalized)) {
-    if (normalized === '::1' || normalized === '::') return true;
-    if (normalized.startsWith('::ffff:')) {
-      return isPrivateIpv4(normalized.slice('::ffff:'.length));
-    }
-    if (
-      normalized.startsWith('fc') ||
-      normalized.startsWith('fd') ||
-      normalized.startsWith('fe8') ||
-      normalized.startsWith('fe9') ||
-      normalized.startsWith('fea') ||
-      normalized.startsWith('feb')
-    ) {
-      return true;
-    }
-    return false;
-  }
-  return false;
-}
-
-export async function assertSafePublicHttpUrl(
-  rawUrl: string,
-  options: { checkDns?: boolean; allowPrivateNetwork?: boolean } = {}
-): Promise<URL> {
-  let parsed: URL;
+async function resolveContainedPath(
+  candidatePath: string,
+  rootRealPath: string
+): Promise<string | null> {
   try {
-    parsed = new URL(rawUrl);
+    const real = await fs.realpath(candidatePath);
+    if (real === rootRealPath || real.startsWith(rootRealPath + path.sep)) {
+      return real;
+    }
+    return null;
   } catch {
-    throw new Error(`Invalid URL: ${rawUrl}`);
+    return null;
   }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported URL protocol "${parsed.protocol}". Only http: and https: are allowed.`);
-  }
-
-  if (options.allowPrivateNetwork) {
-    return parsed;
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host.endsWith('.localdomain')
-  ) {
-    throw new Error(`Blocked non-public hostname: ${host}`);
-  }
-
-  if (net.isIP(host.replace(/^\[|\]$/g, ''))) {
-    if (isPrivateIp(host)) {
-      throw new Error(`Blocked private or loopback IP address: ${host}`);
-    }
-    return parsed;
-  }
-
-  if (options.checkDns) {
-    const records = await dns.lookup(host, { all: true });
-    if (records.length === 0) {
-      throw new Error(`DNS resolution returned no addresses for ${host}`);
-    }
-    for (const record of records) {
-      if (isPrivateIp(record.address)) {
-        throw new Error(`Blocked DNS-resolved private IP (${record.address}) for ${host}`);
-      }
-    }
-  }
-
-  return parsed;
 }
 
 export async function analyzeAeoAssets(
   assets: AeoAssets,
   options: AuditOptions = {},
   source: 'directory' | 'html' | 'url' = 'html',
-  targetLabel?: string
+  targetLabel?: string,
+  internalFlags: { checkDns?: boolean } = {}
 ): Promise<AeoAuditResult> {
   const html = assets.html ?? '';
   const robots = analyzeRobotsTxt(assets.robotsTxt);
@@ -127,9 +53,14 @@ export async function analyzeAeoAssets(
     checkLinks: options.checkLinks && source === 'url',
     fetchFn: options.fetchFn,
     timeoutMs: options.timeoutMs,
+    allowPrivateNetwork: options.allowPrivateNetwork,
+    checkDns: internalFlags.checkDns,
   });
-  const schema = analyzeSchemaAndStructure(html);
-  const answer_first = analyzeAnswerFirst(html, options.targetQuery);
+
+  // Parse HTML once with Cheerio and share `$` across schema and answer-first analyzers
+  const $ = cheerio.load(html);
+  const schema = analyzeSchemaAndStructure($);
+  const answer_first = analyzeAnswerFirst($, options.targetQuery);
 
   const aeo_score = Math.round(
     robots.score * 0.2 +
@@ -181,12 +112,17 @@ export async function auditHtml(
   );
 }
 
-async function readOptionalFile(candidates: string[]): Promise<string | null> {
+async function readOptionalFile(
+  candidates: string[],
+  rootRealPath: string
+): Promise<string | null> {
   for (const filePath of candidates) {
     try {
-      const stat = await fs.stat(filePath);
+      const real = await resolveContainedPath(filePath, rootRealPath);
+      if (!real) continue;
+      const stat = await fs.stat(real);
       if (stat.isFile()) {
-        return await fs.readFile(filePath, 'utf8');
+        return await fs.readFile(real, 'utf8');
       }
     } catch {
       // continue to next candidate
@@ -195,22 +131,30 @@ async function readOptionalFile(candidates: string[]): Promise<string | null> {
   return null;
 }
 
-async function findHtmlEntryInDirectory(dir: string): Promise<string | null> {
+async function findHtmlEntryInDirectory(
+  dir: string,
+  rootRealPath: string
+): Promise<string | null> {
   const directCandidates = [
     path.join(dir, 'index.html'),
     path.join(dir, 'public', 'index.html'),
     path.join(dir, 'dist', 'index.html'),
   ];
-  const direct = await readOptionalFile(directCandidates);
+  const direct = await readOptionalFile(directCandidates, rootRealPath);
   if (direct !== null) return direct;
 
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
-    const htmlFile = entries
-      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html'))
-      .sort((a, b) => a.name.localeCompare(b.name))[0];
-    if (htmlFile) {
-      return await fs.readFile(path.join(dir, htmlFile.name), 'utf8');
+    const htmlFiles = entries
+      .filter((e) => (e.isFile() || e.isSymbolicLink()) && e.name.toLowerCase().endsWith('.html'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const htmlFile of htmlFiles) {
+      const real = await resolveContainedPath(path.join(dir, htmlFile.name), rootRealPath);
+      if (!real) continue;
+      const stat = await fs.stat(real);
+      if (stat.isFile()) {
+        return await fs.readFile(real, 'utf8');
+      }
     }
   } catch {
     // ignore
@@ -219,7 +163,7 @@ async function findHtmlEntryInDirectory(dir: string): Promise<string | null> {
 }
 
 /**
- * 100% offline directory audit. Reads local files only and NEVER calls fetch.
+ * 100% offline directory audit. Reads local files only (with symlink containment) and NEVER calls fetch.
  */
 export async function auditDirectory(
   dir: string,
@@ -230,19 +174,25 @@ export async function auditDirectory(
 
   if (stat.isFile()) {
     const parentDir = path.dirname(resolvedDir);
-    const html = await fs.readFile(resolvedDir, 'utf8');
-    const robotsTxt = await readOptionalFile([
-      path.join(parentDir, 'robots.txt'),
-      path.join(parentDir, 'public', 'robots.txt'),
-    ]);
-    const llmsTxt = await readOptionalFile([
-      path.join(parentDir, 'llms.txt'),
-      path.join(parentDir, 'public', 'llms.txt'),
-    ]);
-    const llmsFullTxt = await readOptionalFile([
-      path.join(parentDir, 'llms-full.txt'),
-      path.join(parentDir, 'public', 'llms-full.txt'),
-    ]);
+    const parentRealPath = await fs.realpath(parentDir);
+    const containedFile = await resolveContainedPath(resolvedDir, parentRealPath);
+    if (!containedFile) {
+      throw new Error(`Refusing to read file outside parent directory via symlink: ${resolvedDir}`);
+    }
+
+    const html = await fs.readFile(containedFile, 'utf8');
+    const robotsTxt = await readOptionalFile(
+      [path.join(parentDir, 'robots.txt'), path.join(parentDir, 'public', 'robots.txt')],
+      parentRealPath
+    );
+    const llmsTxt = await readOptionalFile(
+      [path.join(parentDir, 'llms.txt'), path.join(parentDir, 'public', 'llms.txt')],
+      parentRealPath
+    );
+    const llmsFullTxt = await readOptionalFile(
+      [path.join(parentDir, 'llms-full.txt'), path.join(parentDir, 'public', 'llms-full.txt')],
+      parentRealPath
+    );
 
     return analyzeAeoAssets(
       {
@@ -262,20 +212,22 @@ export async function auditDirectory(
     throw new Error(`Target is neither a file nor directory: ${resolvedDir}`);
   }
 
+  const rootRealPath = await fs.realpath(resolvedDir);
+
   const [html, robotsTxt, llmsTxt, llmsFullTxt] = await Promise.all([
-    findHtmlEntryInDirectory(resolvedDir),
-    readOptionalFile([
-      path.join(resolvedDir, 'robots.txt'),
-      path.join(resolvedDir, 'public', 'robots.txt'),
-    ]),
-    readOptionalFile([
-      path.join(resolvedDir, 'llms.txt'),
-      path.join(resolvedDir, 'public', 'llms.txt'),
-    ]),
-    readOptionalFile([
-      path.join(resolvedDir, 'llms-full.txt'),
-      path.join(resolvedDir, 'public', 'llms-full.txt'),
-    ]),
+    findHtmlEntryInDirectory(resolvedDir, rootRealPath),
+    readOptionalFile(
+      [path.join(resolvedDir, 'robots.txt'), path.join(resolvedDir, 'public', 'robots.txt')],
+      rootRealPath
+    ),
+    readOptionalFile(
+      [path.join(resolvedDir, 'llms.txt'), path.join(resolvedDir, 'public', 'llms.txt')],
+      rootRealPath
+    ),
+    readOptionalFile(
+      [path.join(resolvedDir, 'llms-full.txt'), path.join(resolvedDir, 'public', 'llms-full.txt')],
+      rootRealPath
+    ),
   ]);
 
   return analyzeAeoAssets(
@@ -297,18 +249,26 @@ export const auditLocalDirectory = auditDirectory;
 async function fetchOptionalText(
   url: string,
   fetchFn: typeof fetch,
-  timeoutMs: number
+  timeoutMs: number,
+  ssrfFlags: { checkDns: boolean; allowPrivateNetwork?: boolean }
 ): Promise<string | null> {
   try {
-    const res = await fetchFn(url, {
+    const res = await safeFetchLocal(url, {
+      fetchFn,
       method: 'GET',
       headers: {
         'user-agent': 'aeo-lint/0.1 (+https://parrotrank.com)',
         accept: 'text/plain, text/markdown, */*;q=0.8',
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
+      maxRedirects: 3,
+      checkDns: ssrfFlags.checkDns,
+      allowPrivateNetwork: ssrfFlags.allowPrivateNetwork,
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
     return await res.text();
   } catch {
     return null;
@@ -330,30 +290,41 @@ export async function auditUrlLocal(
   const usingInjectedFetch = typeof options.fetchFn === 'function';
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
+  const checkDns = !usingInjectedFetch;
 
   const parsedUrl = await assertSafePublicHttpUrl(rawUrl, {
-    checkDns: !usingInjectedFetch,
+    checkDns,
     allowPrivateNetwork: options.allowPrivateNetwork,
   });
 
   const origin = parsedUrl.origin;
-  const htmlPromise = fetchFn(parsedUrl.toString(), {
+  const ssrfFlags = {
+    checkDns,
+    allowPrivateNetwork: options.allowPrivateNetwork,
+  };
+
+  const htmlPromise = safeFetchLocal(parsedUrl.toString(), {
+    fetchFn,
     method: 'GET',
     headers: {
       'user-agent': 'aeo-lint/0.1 (+https://parrotrank.com)',
       accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     },
-    signal: AbortSignal.timeout(timeoutMs),
+    timeoutMs,
+    maxRedirects: 3,
+    checkDns,
+    allowPrivateNetwork: options.allowPrivateNetwork,
   });
 
   const [htmlRes, robotsTxt, llmsTxt, llmsFullTxt] = await Promise.all([
     htmlPromise,
-    fetchOptionalText(`${origin}/robots.txt`, fetchFn, timeoutMs),
-    fetchOptionalText(`${origin}/llms.txt`, fetchFn, timeoutMs),
-    fetchOptionalText(`${origin}/llms-full.txt`, fetchFn, timeoutMs),
+    fetchOptionalText(`${origin}/robots.txt`, fetchFn, timeoutMs, ssrfFlags),
+    fetchOptionalText(`${origin}/llms.txt`, fetchFn, timeoutMs, ssrfFlags),
+    fetchOptionalText(`${origin}/llms-full.txt`, fetchFn, timeoutMs, ssrfFlags),
   ]);
 
   if (!htmlRes.ok) {
+    await htmlRes.body?.cancel().catch(() => undefined);
     throw new Error(`Failed to fetch ${parsedUrl.toString()}: HTTP ${htmlRes.status}`);
   }
 
@@ -369,6 +340,7 @@ export async function auditUrlLocal(
     },
     { ...options, fetchFn },
     'url',
-    parsedUrl.toString()
+    parsedUrl.toString(),
+    { checkDns }
   );
 }

@@ -1,11 +1,11 @@
 {
   "name": "aeo-lint",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "100% offline AEO (Answer Engine Optimization) technical linter for robots.txt AI bots, llms.txt, JSON-LD schema, and answer-first copy.",
   "homepage": "https://parrotrank.com",
   "repository": {
     "type": "git",
-    "url": "https://github.com/coduy96/aeo-lint.git"
+    "url": "git+https://github.com/coduy96/aeo-lint.git"
   },
   "keywords": [
     "aeo",
@@ -28,7 +28,7 @@
     }
   },
   "bin": {
-    "aeo-lint": "./dist/cli.js"
+    "aeo-lint": "dist/cli.js"
   },
   "files": [
     "dist",

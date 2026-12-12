@@ -40,10 +40,10 @@ function findFirstParagraphAfterHeading(
 }
 
 export function analyzeAnswerFirst(
-  html: string,
+  htmlOrDoc: string | cheerio.CheerioAPI,
   targetQuery?: string
 ): AnswerFirstAnalysis {
-  const $ = cheerio.load(html);
+  const $ = typeof htmlOrDoc === 'string' ? cheerio.load(htmlOrDoc) : htmlOrDoc;
   const fixes: AeoFix[] = [];
   const sections: AnswerFirstSection[] = [];
 

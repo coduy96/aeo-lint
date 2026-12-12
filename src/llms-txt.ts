@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { safeFetchLocal } from './ssrf.js';
 import type { AeoFix, LlmsTxtAnalysis, LlmsTxtLink } from './types.js';
 
 export interface AnalyzeLlmsOptions {
@@ -8,9 +9,16 @@ export interface AnalyzeLlmsOptions {
   checkLinks?: boolean;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  allowPrivateNetwork?: boolean;
+  checkDns?: boolean;
 }
 
-const MARKDOWN_LINK_RE = /(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+const MAX_LLMS_LINES = 10_000;
+const MAX_LINE_LENGTH = 4_096;
+
+// Bounded, non-backtracking Markdown link matcher (prevents O(N^2) ReDoS on repeated `[`)
+const MARKDOWN_LINK_RE =
+  /(?<!!)\[([^[\]\r\n]{1,512})\]\(([^)\s\r\n]{1,2048})(?:\s+"[^"\r\n]{0,512}")?\)/g;
 
 function stripQueryAndHash(target: string): string {
   const hashIdx = target.indexOf('#');
@@ -21,6 +29,15 @@ function stripQueryAndHash(target: string): string {
 
 function isRemoteUrl(target: string): boolean {
   return target.startsWith('http://') || target.startsWith('https://');
+}
+
+function existsWithinRealBase(candidatePath: string, resolvedBaseReal: string): boolean {
+  try {
+    const real = fs.realpathSync(candidatePath);
+    return real === resolvedBaseReal || real.startsWith(resolvedBaseReal + path.sep);
+  } catch {
+    return false;
+  }
 }
 
 export async function analyzeLlmsTxt(
@@ -55,14 +72,15 @@ export async function analyzeLlmsTxt(
     };
   }
 
-  const lines = llmsTxt.split(/\r?\n/);
+  const lines = llmsTxt.split(/\r?\n/, MAX_LLMS_LINES);
   let title: string | null = null;
   const summaryLines: string[] = [];
   let currentSection: string | null = null;
   const links: LlmsTxtLink[] = [];
 
   for (const rawLine of lines) {
-    const line = rawLine.trim();
+    const bounded = rawLine.length > MAX_LINE_LENGTH ? rawLine.slice(0, MAX_LINE_LENGTH) : rawLine;
+    const line = bounded.trim();
     if (!line) continue;
 
     if (!title && /^#\s+(.+)$/.test(line)) {
@@ -107,9 +125,16 @@ export async function analyzeLlmsTxt(
   const summary = summaryLines.length > 0 ? summaryLines.join(' ') : null;
   const hasBlockquoteSummary = Boolean(summary);
 
-  // Verify local relative file targets in offline directory mode
+  // Verify local relative file targets in offline directory mode with realpath symlink containment
   if (options.baseDir) {
     const resolvedBase = path.resolve(options.baseDir);
+    let resolvedBaseReal = resolvedBase;
+    try {
+      resolvedBaseReal = fs.realpathSync(resolvedBase);
+    } catch {
+      resolvedBaseReal = resolvedBase;
+    }
+
     for (const link of links) {
       if (!link.isRelative) continue;
       const cleanPath = stripQueryAndHash(link.url);
@@ -122,17 +147,21 @@ export async function analyzeLlmsTxt(
         link.targetExists = false;
         continue;
       }
+      const publicCandidate = path.resolve(resolvedBase, 'public', normalizedRel);
+      const publicWithinBase =
+        publicCandidate === resolvedBase || publicCandidate.startsWith(resolvedBase + path.sep);
       link.targetExists =
-        fs.existsSync(candidate) ||
-        fs.existsSync(path.join(candidate, 'index.html')) ||
-        fs.existsSync(path.resolve(resolvedBase, 'public', normalizedRel));
+        existsWithinRealBase(candidate, resolvedBaseReal) ||
+        existsWithinRealBase(path.join(candidate, 'index.html'), resolvedBaseReal) ||
+        (publicWithinBase && existsWithinRealBase(publicCandidate, resolvedBaseReal));
     }
   }
 
-  // Optional HTTP link check ONLY when explicitly requested in URL mode with a fetchFn
+  // Optional HTTP link check ONLY when explicitly requested in URL mode with SSRF + manual redirects
   if (options.checkLinks && options.fetchFn) {
     const fetchFn = options.fetchFn;
     const timeoutMs = options.timeoutMs ?? 5000;
+    const checkDns = options.checkDns ?? fetchFn === globalThis.fetch;
     const targets = links.slice(0, 15);
     await Promise.all(
       targets.map(async (link) => {
@@ -148,15 +177,25 @@ export async function analyzeLlmsTxt(
           }
         }
         try {
-          const res = await fetchFn(resolvedUrl, {
+          const res = await safeFetchLocal(resolvedUrl, {
+            fetchFn,
             method: 'HEAD',
-            signal: AbortSignal.timeout(timeoutMs),
+            timeoutMs,
+            maxRedirects: 3,
+            checkDns,
+            allowPrivateNetwork: options.allowPrivateNetwork,
           });
+          await res.body?.cancel().catch(() => undefined);
           if (res.status === 405) {
-            const getRes = await fetchFn(resolvedUrl, {
+            const getRes = await safeFetchLocal(resolvedUrl, {
+              fetchFn,
               method: 'GET',
-              signal: AbortSignal.timeout(timeoutMs),
+              timeoutMs,
+              maxRedirects: 3,
+              checkDns,
+              allowPrivateNetwork: options.allowPrivateNetwork,
             });
+            await getRes.body?.cancel().catch(() => undefined);
             link.httpStatus = getRes.status;
           } else {
             link.httpStatus = res.status;
@@ -169,7 +208,9 @@ export async function analyzeLlmsTxt(
   }
 
   const brokenLinks = links.filter(
-    (l) => l.targetExists === false || (typeof l.httpStatus === 'number' && (l.httpStatus === 0 || l.httpStatus >= 400))
+    (l) =>
+      l.targetExists === false ||
+      (typeof l.httpStatus === 'number' && (l.httpStatus === 0 || l.httpStatus >= 400))
   );
 
   let score = 30; // base credit for having llms.txt
@@ -182,7 +223,8 @@ export async function analyzeLlmsTxt(
       category: 'llms_txt',
       target: 'llms.txt',
       issue: 'llms.txt is missing an H1 title (`# Title`).',
-      recommendation: 'Add a top-level `# Brand or Product Name` heading as the first line of llms.txt.',
+      recommendation:
+        'Add a top-level `# Brand or Product Name` heading as the first line of llms.txt.',
     });
   }
 
@@ -207,7 +249,8 @@ export async function analyzeLlmsTxt(
       category: 'llms_txt',
       target: 'llms.txt',
       issue: 'llms.txt contains no Markdown links `[Title](url)`.',
-      recommendation: 'List curated Markdown links grouped under `## Section` headings so LLMs can locate canonical docs and specs.',
+      recommendation:
+        'List curated Markdown links grouped under `## Section` headings so LLMs can locate canonical docs and specs.',
     });
   }
 
@@ -219,7 +262,8 @@ export async function analyzeLlmsTxt(
       category: 'llms_txt',
       target: 'llms-full.txt',
       issue: 'llms-full.txt is not present.',
-      recommendation: 'Optionally publish /llms-full.txt with expanded inline documentation for deep context ingestion.',
+      recommendation:
+        'Optionally publish /llms-full.txt with expanded inline documentation for deep context ingestion.',
     });
   }
 
