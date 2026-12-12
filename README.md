@@ -17,8 +17,14 @@
 # Run locally against a built site directory (zero API keys)
 npx aeo-lint --dir ./dist --json
 
-# Or audit a single HTML file + robots.txt + llms.txt
-npx aeo-lint --html ./index.html --robots ./robots.txt --llms ./llms.txt
+# Check answer-first coverage against a target query
+npx aeo-lint --dir ./dist --query "best mcp seo tool"
+
+# Audit a single HTML file (auto-discovers sibling robots.txt and llms.txt)
+npx aeo-lint ./dist/index.html
+
+# Or audit a live public URL and verify llms.txt links
+npx aeo-lint https://example.com --check-links --json
 ```
 
 ## Upgrade to Live SERP & AI Citations (ParrotRank Cloud)

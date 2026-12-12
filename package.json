@@ -1,6 +1,6 @@
 {
   "name": "aeo-lint",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "100% offline AEO (Answer Engine Optimization) technical linter for robots.txt AI bots, llms.txt, JSON-LD schema, and answer-first copy.",
   "homepage": "https://parrotrank.com",
   "repository": {
